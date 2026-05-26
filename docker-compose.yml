@@ -1,0 +1,188 @@
+# AppFlowy Cloud セルフホスト構成
+# - postgres / valkey は network_mode "none" + named volume の UDS 共有で TCP 遮断
+# - HTTP バックエンドは internal bridge ネット + Docker DNS で名前解決
+# - nginx だけが network_mode: service:tailscale で Tailscale の netns を継承
+# - tailscale は internal ネットにも参加 (nginx の Docker DNS 解決のため)
+# - 初回のみ手動認証: docker compose exec tailscale tailscale up
+
+services:
+  tailscale:
+    image: tailscale/tailscale:latest
+    restart: unless-stopped
+    hostname: ${TS_HOSTNAME:-appflowy}
+    cap_add:
+      - NET_ADMIN
+      - SYS_MODULE
+    environment:
+      - TS_STATE_DIR=/var/lib/tailscale
+      - TS_EXTRA_ARGS=--advertise-exit-node=false
+      - TS_SERVE_CONFIG=/config/serve.json
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    volumes:
+      - ./volumes/tailscale:/var/lib/tailscale
+      - ./tailscale-serve.json:/config/serve.json:ro
+      - /dev/net/tun:/dev/net/tun
+    networks:
+      - internal
+
+  nginx:
+    image: nginx:alpine
+    restart: unless-stopped
+    network_mode: "service:tailscale"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - tailscale
+      - appflowy_cloud
+      - appflowy_web
+      - gotrue
+
+  postgres:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    network_mode: "none"
+    environment:
+      - POSTGRES_USER=${POSTGRES_USER}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD}
+      - POSTGRES_DB=${POSTGRES_DB}
+    volumes:
+      # pg18+ のレイアウト: 親ディレクトリを mount (data/<major-version>/ サブディレクトリに格納される)
+      - ./volumes/postgres:/var/lib/postgresql
+      - pg_sock:/var/run/postgresql
+      # 初期化スクリプト (ALTER USER ... SET search_path で GoTrue admin createuser を通す)
+      - ./postgres/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB} -h /var/run/postgresql"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  valkey:
+    image: valkey/valkey:8-alpine
+    restart: unless-stopped
+    network_mode: "none"
+    command: >
+      valkey-server
+        --unixsocket /var/run/valkey/valkey.sock
+        --unixsocketperm 666
+        --port 0
+        --save 60 1
+        --loglevel warning
+    volumes:
+      - ./volumes/valkey:/data
+      - valkey_sock:/var/run/valkey
+    healthcheck:
+      test: ["CMD", "valkey-cli", "-s", "/var/run/valkey/valkey.sock", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  versitygw:
+    image: ghcr.io/versity/versitygw:latest
+    restart: unless-stopped
+    environment:
+      - ROOT_ACCESS_KEY=${VGW_ACCESS_KEY}
+      - ROOT_SECRET_KEY=${VGW_SECRET_KEY}
+      - VGW_PORT=:7070
+      - VGW_BACKEND=posix
+      - VGW_BACKEND_ARGS=/data/s3
+      - VGW_IAM_DIR=/data/iam
+      - VGW_VERSIONING_DIR=/data/versioning
+    volumes:
+      - ./volumes/versitygw/s3:/data/s3
+      - ./volumes/versitygw/versioning:/data/versioning
+      - ./volumes/versitygw/iam:/data/iam
+    networks:
+      - internal
+
+  gotrue:
+    image: appflowyinc/gotrue:latest
+    restart: unless-stopped
+    environment:
+      - GOTRUE_ADMIN_EMAIL=${GOTRUE_ADMIN_EMAIL}
+      - GOTRUE_ADMIN_PASSWORD=${GOTRUE_ADMIN_PASSWORD}
+      - GOTRUE_DISABLE_SIGNUP=${GOTRUE_DISABLE_SIGNUP:-true}
+      - GOTRUE_SITE_URL=appflowy-flutter://
+      - GOTRUE_URI_ALLOW_LIST=**
+      - GOTRUE_JWT_SECRET=${GOTRUE_JWT_SECRET}
+      - GOTRUE_JWT_EXP=7200
+      - GOTRUE_DB_DRIVER=postgres
+      # UDS で postgres へ。ホスト名は空 + ?host=/var/run/postgresql
+      # search_path=auth,public: GoTrue は migration を auth schema に作るが admin createuser は
+      # 非修飾名で identities を引くため public→auth の順で名前解決させる
+      - DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@/${POSTGRES_DB}?host=/var/run/postgresql&search_path=auth,public
+      - API_EXTERNAL_URL=${APPFLOWY_BASE_URL}/gotrue
+      - PORT=9999
+      - GOTRUE_MAILER_AUTOCONFIRM=${GOTRUE_MAILER_AUTOCONFIRM:-true}
+    volumes:
+      - pg_sock:/var/run/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://localhost:9999/health || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 30s
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  appflowy_cloud:
+    image: appflowyinc/appflowy_cloud:latest
+    restart: unless-stopped
+    environment:
+      - RUST_LOG=info
+      - APPFLOWY_ENVIRONMENT=production
+      # sqlx (Rust) は @/db?host=... 形式の空ホストを受け付けないため
+      # socket path を percent-encoding して host 部に直接入れる
+      - APPFLOWY_DATABASE_URL=postgresql://${POSTGRES_USER}:${POSTGRES_PASSWORD}@%2Fvar%2Frun%2Fpostgresql/${POSTGRES_DB}
+      # UDS が動かなければ valkey を internal + --port 6379 に戻し redis://valkey:6379 に変更
+      - APPFLOWY_REDIS_URI=redis+unix:///var/run/valkey/valkey.sock
+      - APPFLOWY_GOTRUE_BASE_URL=http://gotrue:9999
+      - APPFLOWY_GOTRUE_JWT_SECRET=${GOTRUE_JWT_SECRET}
+      - APPFLOWY_S3_USE_MINIO=true
+      - APPFLOWY_S3_MINIO_URL=http://versitygw:7070
+      - APPFLOWY_S3_ACCESS_KEY=${VGW_ACCESS_KEY}
+      - APPFLOWY_S3_SECRET_KEY=${VGW_SECRET_KEY}
+      - APPFLOWY_S3_BUCKET=appflowy
+      - APPFLOWY_S3_REGION=us-east-1
+      - APPFLOWY_S3_CREATE_BUCKET=true
+      - APPFLOWY_BASE_URL=${APPFLOWY_BASE_URL}
+      - APPFLOWY_WEB_URL=${APPFLOWY_BASE_URL}
+      - AI_ENABLED=false
+    volumes:
+      - pg_sock:/var/run/postgresql
+      - valkey_sock:/var/run/valkey
+    networks:
+      - internal
+    depends_on:
+      postgres:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+      gotrue:
+        condition: service_healthy
+      versitygw:
+        condition: service_started
+
+  appflowy_web:
+    image: appflowyinc/appflowy_web:latest
+    restart: unless-stopped
+    environment:
+      - APPFLOWY_BASE_URL=${APPFLOWY_BASE_URL}
+      - APPFLOWY_GOTRUE_BASE_URL=${APPFLOWY_BASE_URL}/gotrue
+      - APPFLOWY_WS_BASE_URL=${APPFLOWY_WS_BASE_URL}/ws
+    networks:
+      - internal
+    depends_on:
+      - appflowy_cloud
+
+networks:
+  internal:
+
+volumes:
+  pg_sock:
+  valkey_sock:
